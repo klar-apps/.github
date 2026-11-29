@@ -1,0 +1,96 @@
+# Vorlage aus klar-finance. Setzt voraus: App in mobile/, Expo, scripts typecheck und test.
+name: Android-Test-APK
+
+# Nur auf Abruf: Der signierte Build entsteht lokal. Dieser Lauf dient Claude und Codex
+# als Android-Prüfung ohne den PC des Projektinhabers (gh workflow run … --ref <Branch>).
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  android:
+    name: Unsignierte Android-Test-APK
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    defaults:
+      run:
+        working-directory: mobile
+    env:
+      ANDROID_BUILD_TOOLS: '37.0.0'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: mobile/package-lock.json
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm test
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Android SDK installieren
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" \
+            "platforms;android-37.0" "build-tools;$ANDROID_BUILD_TOOLS" \
+            "ndk;27.1.12297006" "cmake;3.22.1"
+      - run: npx expo prebuild --platform android --clean
+        env:
+          CI: 'true'
+      - name: Signierung im generierten Gradle-Projekt ausschalten
+        run: |
+          node <<'NODE'
+          const fs = require('node:fs');
+          const file = 'android/app/build.gradle';
+          const original = fs.readFileSync(file, 'utf8');
+          const releaseSigning = /(^[ \t]*release[ \t]*\{[ \t]*\r?\n(?:[ \t]*\/\/[^\r\n]*\r?\n)*[ \t]*)signingConfig signingConfigs\.debug(?=[ \t]*\r?$)/gm;
+          if ([...original.matchAll(releaseSigning)].length !== 1) {
+            throw new Error('Expo-Release-Signierung hat sich geändert. Generierte Gradle-Datei prüfen.');
+          }
+          fs.writeFileSync(file, original.replace(releaseSigning, '$1signingConfig = null'));
+          NODE
+      - name: Release-Variante für ARM64 bauen
+        working-directory: mobile/android
+        run: ./gradlew assembleRelease --no-daemon -PreactNativeArchitectures=arm64-v8a
+      - name: APK prüfen und Artefakt vorbereiten
+        id: apk
+        run: |
+          sdk_tools="$ANDROID_HOME/build-tools/$ANDROID_BUILD_TOOLS"
+          apk="android/app/build/outputs/apk/release/app-release-unsigned.apk"
+          test -f "$apk"
+          if "$sdk_tools/apksigner" verify "$apk"; then
+            echo "::error::Die Test-APK ist signiert."
+            exit 1
+          fi
+          "$sdk_tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/klar-apk-badging.txt"
+          node <<'NODE'
+          const fs = require('node:fs');
+          const path = require('node:path');
+          const { expo } = require('./app.json');
+          const badging = fs.readFileSync(path.join(process.env.RUNNER_TEMP, 'klar-apk-badging.txt'), 'utf8');
+          const expected = "package: name='" + expo.android.package + "' versionCode='" +
+            expo.android.versionCode + "' versionName='" + expo.version + "'";
+          if (!badging.startsWith(expected + ' ')) {
+            throw new Error('Paket-ID oder Version in der APK weicht von app.json ab.');
+          }
+          const name = expo.name.replace(/\s+/g, '-') + '-' + expo.version + '-' + expo.android.versionCode + '-unsigniert';
+          const output = 'dist/github-android';
+          fs.mkdirSync(output, { recursive: true });
+          fs.copyFileSync('android/app/build/outputs/apk/release/app-release-unsigned.apk', path.join(output, name + '.apk'));
+          fs.writeFileSync(path.join(output, 'HINWEIS.txt'),
+            'Unsignierte Test-APK. Nicht installierbar als Update der echten App ' + expo.name + '.\n');
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, 'name=' + name + '\n');
+          console.log(expected);
+          NODE
+      - uses: actions/upload-artifact@v7
+        with:
+          name: ${{ steps.apk.outputs.name }}
+          path: mobile/dist/github-android/
+          retention-days: 7
+          if-no-files-found: error
